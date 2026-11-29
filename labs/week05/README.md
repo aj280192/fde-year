@@ -8,12 +8,14 @@ background; the client checks on it, cancels it, or retries it if it failed. Not
 client's connection drops. When the health RAG is configured, the same API also answers questions
 from six public health guideline booklets, with citations, or says it can't find the answer.
 
-Built in weeks 4 and 5 and deployed in week 8. It runs on **Google Cloud Run** (`asia-southeast1`),
-with tasks stored in **Cloud SQL Postgres 17**, and every change passes lint, type-checking, tests on a
+Built in weeks 4 and 5 and deployed in week 8. It ran on **Google Cloud Run** (`asia-southeast1`), with
+tasks stored in **Cloud SQL Postgres 17**, from 28 to 29 November 2026; the project was then deleted to
+stop costs, and [DEPLOY.md](DEPLOY.md) recreates it. Every change passes lint, type-checking, tests on a
 real Postgres and an image build in [CI](../../.github/workflows/ci.yml) before it reaches `main`.
 
 - Design, in full: [DESIGN.md](DESIGN.md)
 - Five decisions, in short: [DECISIONS.md](DECISIONS.md)
+- Deploying to Google Cloud, and shutting it down: [DEPLOY.md](DEPLOY.md)
 - A quick-start guide for API users: [notes/week04.md](../../notes/week04.md)
 
 ---
@@ -81,6 +83,24 @@ flowchart TB
 
 ## Run it
 
+### Postgres, the first time
+One container named `pg` serves every database in the repository: `tasks` for the API, `tasks_test` for
+the tests, and `health_rag` for the capstone. The image includes pgvector, which the health RAG needs.
+```bash
+docker run -d --name pg \
+  -e POSTGRES_PASSWORD=dev \
+  -p 5432:5432 \
+  -v fde-pg:/var/lib/postgresql/data \
+  pgvector/pgvector:pg17
+docker exec pg psql -U postgres -c "CREATE DATABASE tasks;"
+docker exec pg psql -U postgres -c "CREATE DATABASE tasks_test;"
+```
+- `-v fde-pg:...` keeps the data in a named Docker volume, so it survives the container being removed.
+- `dev` is a local-only password; never use it anywhere else.
+- After a restart of your machine, `docker start pg` is all it needs.
+- The `tasks` schema comes from Alembic (below); `tasks_test`'s tables are created by the tests
+  themselves (`conftest.py`).
+
 ### Locally
 ```bash
 docker start pg                         # Postgres 17 with pgvector, container name "pg"
@@ -113,10 +133,13 @@ uv run pytest labs/week05 --cov=labs/week05 --cov-report=term-missing -q
 ```
 
 ### On Google Cloud Run
-One-off setup: a project with a budget alert; a Cloud SQL Postgres 17 instance; two secrets in Secret
-Manager (`tasks-api-key-hash` and `database-url`); and a service account with only
-`roles/cloudsql.client` and read access to those two secrets. Migrations run from a laptop through the
-Cloud SQL Auth Proxy. Then, from the repository root:
+**[DEPLOY.md](DEPLOY.md)** has every step: the project, billing and a budget alert; a Cloud SQL Postgres
+17 instance and its database; migrations through the Cloud SQL Auth Proxy; a new API key; two secrets in
+Secret Manager; a service account that can only connect to the database and read those secrets; the
+deploy; checks; deploying a change and rotating the key; troubleshooting; and **shutting it all down**
+(pause, remove, or delete the project).
+
+The deploy itself, from the repository root once that setup exists:
 ```bash
 gcloud run deploy api \
   --source . \
@@ -129,9 +152,8 @@ gcloud run deploy api \
   --allow-unauthenticated
 ```
 `--allow-unauthenticated` lets requests reach the service; the API itself still refuses every route
-except `/health` without a valid key. `--max-instances 2` caps the cost. In the cloud, the database
-URL uses Cloud SQL's Unix socket:
-`postgresql+psycopg://postgres:<password>@/tasks?host=/cloudsql/<connection name>`.
+except `/health` without a valid key. `--max-instances 2` caps the cost. Cloud SQL charges every hour it
+runs, so stop or delete it when you're done (DEPLOY.md, "Shutting it down").
 
 ---
 
