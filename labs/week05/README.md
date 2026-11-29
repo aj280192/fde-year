@@ -1,4 +1,157 @@
-# Week 5 · the task API on Postgres
+# Agent task API
+
+[![CI](https://github.com/aj280192/fde-year/actions/workflows/ci.yml/badge.svg)](https://github.com/aj280192/fde-year/actions/workflows/ci.yml)
+
+An HTTP API for long-running AI agent work. A client gives the API a piece of work, such as *"diagnose
+why the payments pods are crash-looping"*, and gets a task id back at once. The work runs in the
+background; the client checks on it, cancels it, or retries it if it failed. Nothing is lost if the
+client's connection drops. When the health RAG is configured, the same API also answers questions
+from six public health guideline booklets, with citations, or says it can't find the answer.
+
+Built in weeks 4 and 5 and deployed in week 8. It runs on **Google Cloud Run** (`asia-southeast1`),
+with tasks stored in **Cloud SQL Postgres 17**, and every change passes lint, type-checking, tests on a
+real Postgres and an image build in [CI](../../.github/workflows/ci.yml) before it reaches `main`.
+
+- Design, in full: [DESIGN.md](DESIGN.md)
+- Five decisions, in short: [DECISIONS.md](DECISIONS.md)
+- A quick-start guide for API users: [notes/week04.md](../../notes/week04.md)
+
+---
+
+## The API at a glance
+
+| Route | What it does | Key scope | Success |
+| --- | --- | --- | --- |
+| `POST /v1/tasks` | create a task; optional `Idempotency-Key` header | write | 202 |
+| `GET /v1/tasks/{id}` | get one task | read | 200 |
+| `GET /v1/tasks` | list your tasks, newest first, page by page | read | 200 |
+| `POST /v1/tasks/{id}:cancel` | stop a task; cancelling twice is safe | write | 200 |
+| `POST /v1/tasks/{id}:retry` | re-run a failed task, as a new task | write | 202 |
+| `GET /v1/tasks/{id}/events` | the task's event stream (501 until there's a worker) | read | 200 |
+| `POST /v1/ask` | answer from the health booklets as server-sent events (501 when the RAG isn't configured) | read | 200 |
+| `GET /health` | liveness: no key needed, not in the schema | none | 200 |
+
+Every request except `/health` sends `X-API-Key`. Every error has one JSON shape, with a stable
+`reason` such as `TASK_NOT_FOUND` (DESIGN.md, section 8).
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    client["Client<br/>curl, the Streamlit page, a bot"] -->|"HTTPS + X-API-Key"| run
+
+    subgraph gcp["Google Cloud, asia-southeast1"]
+        run["Cloud Run: api<br/>FastAPI container<br/>0 to 2 instances"]
+        sql[("Cloud SQL<br/>Postgres 17")]
+        sm["Secret Manager<br/>key hash, database URL"]
+        run -->|"Unix socket"| sql
+        sm -.->|"environment variables at start"| run
+    end
+
+    gh["GitHub Actions<br/>lint, types, tests on Postgres, build"] -.->|"green checks gate main"| repo["main branch"]
+    repo -.->|"gcloud run deploy --source ."| run
+```
+
+**Inside the container,** four layers, each depending only on the ones below it:
+
+```mermaid
+flowchart TB
+    api["api/<br/>routes, API keys and scopes, one error shape, page tokens"]
+    svc["services.py<br/>one function per use case: create, get, cancel, retry, list"]
+    dom["domain/<br/>Task, its six states and allowed moves, idempotency rules"]
+    port["repository.py<br/>TaskRepository protocol, in-memory store"]
+    pg["db/<br/>Postgres store, SQLAlchemy models, Alembic migrations"]
+
+    api --> svc
+    svc --> dom
+    svc --> port
+    pg -.->|"implements"| port
+```
+
+- **`domain/`** holds the rules and knows nothing about HTTP or databases.
+- **`services.py`** runs each use case: fetch, check against the current state, call the domain rule,
+  save.
+- **`api/`** turns HTTP into service calls, and domain errors into HTTP errors.
+- **`db/`** is one implementation of the repository protocol; the in-memory store is the other, and
+  the same tests run on both.
+
+---
+
+## Run it
+
+### Locally
+```bash
+docker start pg                         # Postgres 17 with pgvector, container name "pg"
+export DATABASE_URL=postgresql+psycopg://postgres:dev@localhost:5432/tasks
+(cd labs/week05 && uv run alembic upgrade head)
+
+(cd labs/week05 && uv run python -m api.auth)   # once: prints a new key and its hash
+TASKS_API_KEY_HASH=<the hash> uv run python labs/week05/serve.py
+```
+The API is then at `http://localhost:8000`, with interactive docs at `/docs`. Without `DATABASE_URL`,
+tasks are kept in memory and lost on restart.
+
+### In Docker
+```bash
+docker build -t task-api:local .        # from the repository root
+docker run --rm -p 8080:8080 \
+  -e TASKS_API_KEY_HASH=<the hash> \
+  -e DATABASE_URL=postgresql+psycopg://postgres:dev@host.docker.internal:5432/tasks \
+  task-api:local
+curl -s localhost:8080/health
+```
+The image holds only the API's dependencies and runs as a non-root user. `host.docker.internal` is how
+a container reaches Postgres on the host on Docker Desktop.
+
+### Tests
+```bash
+export TEST_DATABASE_URL=postgresql+psycopg://postgres:dev@localhost:5432/tasks_test
+uv run pytest labs/week05 -q            # every repository and service test runs on memory and Postgres
+uv run pytest labs/week05 --cov=labs/week05 --cov-report=term-missing -q
+```
+
+### On Google Cloud Run
+One-off setup: a project with a budget alert; a Cloud SQL Postgres 17 instance; two secrets in Secret
+Manager (`tasks-api-key-hash` and `database-url`); and a service account with only
+`roles/cloudsql.client` and read access to those two secrets. Migrations run from a laptop through the
+Cloud SQL Auth Proxy. Then, from the repository root:
+```bash
+gcloud run deploy api \
+  --source . \
+  --region asia-southeast1 \
+  --service-account "$SA_EMAIL" \
+  --add-cloudsql-instances "$CONN" \
+  --set-secrets "TASKS_API_KEY_HASH=tasks-api-key-hash:latest,DATABASE_URL=database-url:latest" \
+  --port 8080 --cpu 1 --memory 512Mi \
+  --min-instances 0 --max-instances 2 \
+  --allow-unauthenticated
+```
+`--allow-unauthenticated` lets requests reach the service; the API itself still refuses every route
+except `/health` without a valid key. `--max-instances 2` caps the cost. In the cloud, the database
+URL uses Cloud SQL's Unix socket:
+`postgresql+psycopg://postgres:<password>@/tasks?host=/cloudsql/<connection name>`.
+
+---
+
+## Five decisions
+
+1. **A task is an asynchronous resource:** create returns 202 at once and the client polls, because
+   agent work takes minutes and connections drop.
+2. **`failed` is final; a retry is a new task,** so a task's history is never rewritten and an action
+   is never repeated without the client choosing to.
+3. **Storage behind a protocol, with one test suite run on memory and Postgres,** so the fake is proven
+   to behave like the real store.
+4. **Hashed API keys with read and write scopes; another key's task is 404, not 403,** so a task's
+   existence never leaks.
+5. **Cloud Run, Cloud SQL and Secret Manager, with cost capped by design:** 0 to 2 instances, no
+   secrets in the image, a least-privilege service account; a cold start and no database backups are
+   the accepted trade-offs for a demo.
+
+Each in full, with alternatives and consequences: [DECISIONS.md](DECISIONS.md).
+
+---
 
 ## Schema
 
@@ -11,29 +164,22 @@ erDiagram
     runs ||--o{ tool_calls : makes
 ```
 
-## Run it
-docker start pg
-export DATABASE_URL=postgresql+psycopg://postgres:dev@localhost:5432/tasks
-uv run alembic upgrade head         # from labs/week05
+## Asking questions (`POST /v1/ask`, added 14 Nov)
 
-### Asking questions (`POST /v1/ask`, added 14 Nov)
-
-`POST /v1/ask` answers a question from the health booklets in `capstones/05-health-rag`: an `answer` event
-and a `citations` event, or an `abstain` event with the reason, then `done`. The whole answer is checked
-before any of it is sent (DESIGN.md, section 14, row 19). It needs the capstone's database and Ollama:
+`POST /v1/ask` answers a question from the health booklets in `capstones/05-health-rag`: an `answer`
+event, a `citations` event and a `sources` event, or an `abstain` event with the reason and the
+`sources` it searched, then `done`. The whole answer is checked before any of it is sent (DESIGN.md,
+section 14, row 19). It needs the capstone's database and Ollama, so it runs locally only; the deployed
+image doesn't include the RAG and answers 501.
 
     export HEALTH_RAG_DATABASE_URL=postgresql://postgres:dev@localhost:5432/health_rag
     TASKS_API_KEY_HASH=<hash> uv run python labs/week05/serve.py
     curl -sN -X POST localhost:8000/v1/ask -H "X-API-Key: <key>" -H "Content-Type: application/json" \
       -d '{"question": "How should specimens be collected for suspected anthrax?"}'
 
-Without `HEALTH_RAG_DATABASE_URL`, the route answers 501.
+The Streamlit demo page for it is `capstones/05-health-rag/demo_page.py`.
 
-## Test it
-export TEST_DATABASE_URL=postgresql+psycopg://postgres:dev@localhost:5432/tasks_test
-uv run pytest labs/week05 -q        # repository and service tests run on memory and Postgres
-
-### A lost update, then prevented with `FOR UPDATE`
+## A lost update, then prevented with `FOR UPDATE`
 
 A user cancels a running task (session A) while a worker marks it succeeded (session B). Both read
 the state first, as `services.cancel_task` does.
@@ -57,15 +203,13 @@ alone would not prevent this. The fix to choose (DESIGN.md section 14, row 6):
 - or a unit of work that keeps one transaction across the whole service call (*Architecture
   Patterns* ch. 6)
 
-### Claiming a task: `FOR UPDATE SKIP LOCKED`
+## Claiming a task: `FOR UPDATE SKIP LOCKED`
 
 `claim.sql` is the query a worker runs to take one queued task. In `claim_demo.py`, two workers
 claim at the same moment, without committing: worker 1 gets `t_q1`, worker 2 **skips the locked
 row** and gets `t_q2`, and neither waits. After both commit, `t_q1` and `t_q2` are `running` and
 `t_q3` is still `queued`. Without `SKIP LOCKED`, worker 2 would wait for worker 1 to finish;
 without `FOR UPDATE`, both could take `t_q1`.
-
-### Run them
 
 ```bash
 export TEST_DATABASE_URL=postgresql+psycopg://postgres:dev@localhost:5432/tasks_test

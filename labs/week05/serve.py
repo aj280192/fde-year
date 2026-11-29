@@ -1,6 +1,6 @@
 """Run the task API on localhost:8000 with one dev key.
 
-uv run python labs/week05/auth.py     # once: prints a new key and its hash
+uv run python labs/week05/api/auth.py     # once: prints a new key and its hash
 TASKS_API_KEY_HASH=<hash> uv run python labs/week05/serve.py
 
 With HEALTH_RAG_DATABASE_URL also set, POST /v1/ask answers from the health booklets
