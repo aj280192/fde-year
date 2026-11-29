@@ -87,9 +87,9 @@ def create_app(
 
         return check
 
-    @app.get("/healthz", include_in_schema=False)
-    async def healthz() -> dict[str, str]:
-        """Liveness: the process is up. Checks nothing else, so it can't fail for a slow dependency."""
+    @app.get("/health", include_in_schema=False)
+    async def health() -> dict[str, str]:
+        """Liveness: the process is up. Not /healthz: Cloud Run reserves paths ending in z."""
         return {"status": "ok"}
 
     @app.post("/v1/tasks", status_code=202, responses=err(401, 403, 422))
