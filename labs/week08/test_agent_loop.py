@@ -1,76 +1,11 @@
 """The agent loop, tested with scripted replies: no network, no key, no cost."""
 
-import asyncio
-import copy
-import json
-from typing import Any
+import logging
 
-from agent_loop import Item, Reply, RunResult, Tool, ToolCall, as_dict, run
+from agent_loop import Tool, ToolCall
+from fakes import FakeModel, asks, calls_sent_back, echo_tool, go, outputs, says
 
-
-def asks(*calls: ToolCall) -> Reply:
-    """A scripted reply that requests tools, with output items shaped like the Responses API's."""
-    items = [
-        {
-            "type": "function_call",
-            "call_id": c.id,
-            "name": c.name,
-            "arguments": json.dumps(c.arguments),
-        }
-        for c in calls
-    ]
-    return Reply(text=None, tool_calls=list(calls), output_items=items)
-
-
-def says(text: str) -> Reply:
-    """A scripted final answer."""
-    return Reply(text=text, output_items=[{"role": "assistant", "content": text}])
-
-
-class FakeModel:
-    """Returns scripted replies in order, and records what it was sent each time."""
-
-    def __init__(self, replies: list[Reply]) -> None:
-        self._replies = list(replies)
-        self.seen: list[list[Item]] = []
-
-    async def complete(self, items: list[Item], tools: list[dict[str, Any]]) -> Reply:
-        self.seen.append(
-            copy.deepcopy(items)
-        )  # a copy: the loop keeps appending to the list
-        if not self._replies:
-            raise AssertionError("FakeModel ran out of scripted replies")
-        return self._replies.pop(0)
-
-
-def echo_tool(name: str = "echo") -> Tool:
-    def echo(value: str) -> str:
-        return f"{name}:{value}"
-
-    return Tool(
-        name,
-        "Echo the value.",
-        {"type": "object", "properties": {"value": {"type": "string"}}},
-        echo,
-    )
-
-
-def go(task: str, tools: list[Tool], model: FakeModel, max_steps: int = 8) -> RunResult:
-    return asyncio.run(run(task, tools, model, max_steps))
-
-
-def outputs(items: list[Item]) -> dict[str, str]:
-    """call_id → output, for every tool result in the conversation."""
-    ds = [as_dict(i) for i in items]
-    return {
-        d["call_id"]: d["output"] for d in ds if d.get("type") == "function_call_output"
-    }
-
-
-def calls_sent_back(items: list[Item]) -> list[str]:
-    """The call_ids of the model's own function_call items, as the loop sent them back."""
-    ds = [as_dict(i) for i in items]
-    return [d["call_id"] for d in ds if d.get("type") == "function_call"]
+logging.basicConfig(level=logging.INFO)
 
 
 def test_answers_on_step_2_after_one_tool_call() -> None:
@@ -92,7 +27,10 @@ def test_answers_on_step_2_after_one_tool_call() -> None:
 
 
 def test_step_limit_stops_a_model_that_never_answers() -> None:
-    always_calls = [asks(ToolCall(f"c{i}", "echo", {"value": "x"})) for i in range(20)]
+    # Different arguments each time, so the loop detector (Wed 2 Dec) doesn't stop it first.
+    always_calls = [
+        asks(ToolCall(f"c{i}", "echo", {"value": f"x{i}"})) for i in range(20)
+    ]
     model = FakeModel(always_calls)
     result = go("loop forever", [echo_tool()], model, max_steps=3)
 
