@@ -1,11 +1,7 @@
 """The agent loop, tested with scripted replies: no network, no key, no cost."""
 
-import logging
-
 from agent_loop import Tool, ToolCall
 from fakes import FakeModel, asks, calls_sent_back, echo_tool, go, outputs, says
-
-logging.basicConfig(level=logging.INFO)
 
 
 def test_answers_on_step_2_after_one_tool_call() -> None:

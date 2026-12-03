@@ -208,7 +208,6 @@ async def _run_calls(
     by_name: dict[str, Tool], calls: list[ToolCall], limits: Limits, budget: ToolBudget
 ) -> list[str]:
     """One result per call, in order: the API needs a function_call_output for every call_id, refused or not."""
-    # None: run it; text: the refusal to send instead
     planned: list[str | None] = []  # None: run it; text: the refusal to send instead
     for i, call in enumerate(calls):
         if i >= limits.max_parallel_calls:
@@ -275,7 +274,7 @@ class OpenAIModel:
             tools=tools,  # pyright: ignore[reportArgumentType]
         )
         calls = [
-            ToolCall(id=o.call_id, name=o.name, arguments=_parse_arguments(o.arguments))
+            ToolCall(id=o.call_id, name=o.name, arguments=parse_arguments(o.arguments))
             for o in r.output
             if o.type == "function_call"
         ]
@@ -289,7 +288,7 @@ class OpenAIModel:
         )
 
 
-def _parse_arguments(raw: str | None) -> dict[str, Any]:
+def parse_arguments(raw: str | None) -> dict[str, Any]:
     """The model sends arguments as a JSON string, and sometimes gets it wrong."""
     try:
         parsed = json.loads(raw or "{}")
