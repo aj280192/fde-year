@@ -1,12 +1,36 @@
-# Week 8 · a minimal agent loop
+# Weeks 8 and 9 · a minimal agent loop, and its controls
 
-`run(task, tools, model, max_steps)`: asks the model, runs the tools it requests (several at once),
-sends each result back by call id, and stops at `max_steps` with `stopped_reason="step_limit"`.
-Tool errors are returned to the model as text, never raised.
+Built Wed 25 Nov (week 8); the controls were added Wed 2 Dec (week 9), on the same loop rather than a copy.
+
+`run(task, tools, model, limits=Limits())` asks the model, runs the tools it requests (several at once),
+sends each result back by call id, and stops when the model answers or a control stops it. Tool errors are
+returned to the model as text, never raised.
+
+| Control | Setting in `Limits` | What happens | `stopped_reason` |
+| --- | --- | --- | --- |
+| Step limit | `max_steps` | stops after that many model calls | `step_limit` |
+| Tool-call budget | `max_tool_calls`, `max_calls_per_tool`, `max_parallel_calls` | the call is refused; the refusal goes back to the model as the tool's result | (the run carries on) |
+| Timeouts | `tool_timeout_s`, `run_timeout_s` | a slow tool becomes an error result; a slow run stops | `timeout` |
+| Token and cost budget | `max_tokens`, `max_cost_usd`, `usd_per_m_input`, `usd_per_m_output` | stops before running the tools of the reply that went over | `budget` |
+| Loop detector | `repeat_limit`, `stale_steps` | stops on the same call repeated, or on steps that bring nothing new | `loop` |
+| Kill switch | `kill_env` (`AGENT_KILL`), `kill_file` | checked before every step | `killed` |
+
+Every stop writes one JSON line to the `agent` logger: the reason, steps, tool calls, refusals, tokens,
+cost, the tool calls in progress, and the task's length (never its text).
 
 The loop depends on a small `Model` protocol. `OpenAIModel` adapts the OpenAI Responses API; the tests
-use `FakeModel`, with scripted replies and no network.
+use `FakeModel` from `fakes.py`, with scripted replies and no network.
 
-    set -a; source .env; set +a                 # AGENT_API_KEY, AGENT_MODEL
+    set -a; source .env; set +a                          # AGENT_API_KEY, AGENT_MODEL
     uv run python labs/week08/agent_loop.py "What is 17 times 23?"
-    uv run pytest labs/week08                    # no key needed
+    AGENT_KILL=1 uv run python labs/week08/agent_loop.py  # stops before the first model call
+    uv run pytest labs/week08                             # no key needed
+
+| File | What it holds |
+| --- | --- |
+| `agent_loop.py` | the loop, `call_tool`, the `Model` protocol and the OpenAI adapter |
+| `controls.py` | `Limits` and the pieces the loop consults: `ToolBudget`, `over_budget`, `LoopDetector`, `kill_requested`, `log_stop` |
+| `tools.py` | three toy tools: `calculator`, `lookup`, `flaky` |
+| `fakes.py` | `FakeModel` and the helpers the tests share |
+| `test_agent_loop.py` | the loop itself (6 tests) |
+| `test_controls.py` | one or more tests per control, each with a model that misbehaves (23 tests) |
