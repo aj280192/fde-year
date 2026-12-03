@@ -7,7 +7,7 @@ Phase 2 (weeks 9 to 18, agents and MCP) starts this week, the day after Gate 1 p
 | Mon 30 Nov | *AI Engineering* ch. 9 (inference optimisation); *An Illustrated Guide to AI Agents* ch. 5 (tools, protocols, MCP, skills) | `notes/reading/` |
 | Tue 1 Dec | The ReAct paper; ReAct against native function calling; the five workflow patterns from memory | `notes/papers/react.md`, this note |
 | Wed 2 Dec | The controls layer on the week 8 agent loop; the health RAG's sources marked as untrusted data | `labs/week08/`, `capstones/05-health-rag/` |
-| Thu 3 Dec | The same loop on an open model through vllm-metal; 20 runs per backend | `labs/week08/`, this note |
+| Thu 3 Dec | The same loop on an open model through vllm-metal; 20 runs per backend | `labs/week08/`, `labs/week08/results/`, this note |
 | Fri 4 Dec | Heaps (LC703, LC1046); the two reps still marked redo (LC3, LC1280) | the reps folder, `notes/reps.csv` |
 | Sat 5 Dec | Capstone 1 kickoff: design document, kind cluster, five faults | `capstones/` |
 | Sun 6 Dec | This note's weekly review | this note |
@@ -185,22 +185,91 @@ injection defences are weeks 24 and 25).
 
 ---
 
-## Thu 3 Dec · The loop on an open model (planned)
-- Serve a model from vllm-metal's supported list on the Mac (vLLM on Apple silicon through MLX), with tool
-  calling on: `vllm serve <model> --enable-auto-tool-choice --tool-call-parser <parser>`, the parser
-  matching the model family (the vLLM tool-calling page lists them). Not the bank's cluster.
-- Change only the base URL and model name in the loop. If the local server's Responses endpoint doesn't
-  handle tool calls, add a Chat Completions adapter beside `OpenAIModel`: the `Model` protocol means the
-  loop and its controls don't change.
-- If tool calling fails under vllm-metal, serve the same model with Ollama at `http://localhost:11434/v1`
-  and note the difference.
-- Run the three-tool task 20 times on each backend. Count malformed arguments, missing tool calls and wrong
-  tool choices, plus the stop reasons from the new stop line.
-- From the ch. 9 note: on the open model also time to first token and time per output token per step,
-  and runs per minute as a first rough throughput number.
-- Set `usd_per_m_input` and `usd_per_m_output` for the hosted model, so the cost budget and the stop line
-  show real dollars.
-- Write the differences down: customers will ask why an open model behaves differently.
+## Thu 3 Dec · The loop on an open model
+
+### What I ran
+- **The model:** Qwen3.8 27B, 8-bit MLX weights (`mlx-community/Qwen3.8-27B-8bit`), served on my MacBook
+  Pro (M5 Max, 128 GB) by vllm-metal 0.34.0: `--enable-auto-tool-choice --tool-call-parser qwen3_coder
+  --reasoning-parser qwen3`, `--max-model-len 32768`, `--gpu-memory-utilization 0.5`. Personal machine
+  only.
+- **The hosted baseline:** gpt-6-luna through the OpenAI Responses API, at $0.10 and $0.50 per million
+  input and output tokens.
+- **The task:** the 25 Nov three-tool task ("What is 17 times 23, and what is the capital of France?"),
+  20 runs per backend, one at a time, through the real loop with all six controls on.
+- **New code:** `chat_model.py`, a Chat Completions adapter behind the same `Model` protocol (7 tests);
+  `bench.py`, which runs the task N times and judges each run (10 tests). 46 tests in `labs/week08`.
+- **"Change only the base URL and model name":** it worked. The unchanged loop, with the unchanged
+  Responses API code, ran against vLLM's `/v1/responses` with only `AGENT_BASE_URL` and `AGENT_MODEL`
+  changed. So vLLM was measured through both APIs.
+
+### Results
+
+| Backend | Runs | Correct | Malformed calls | Runs missing a call | Wrong-tool calls | Bad-argument calls | Calls as text | Stop reasons | Median steps | Median s | Mean tokens in / out | Output tokens/s | Runs/min | TTFT ms | ITL ms |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| hosted-responses | 20 | 20/20 | 0 | 0 | 0 | 0 | 0 | answered 20 | 2 | 4.8 | 426 / 77 | 15.2 | 11.9 | - | - |
+| vllm-chat | 20 | 20/20 | 0 | 0 | 0 | 0 | 0 | answered 20 | 2 | 17.4 | 1217 / 200 | 10.6 | 3.2 | 1325 | 85 |
+| vllm-responses | 20 | 20/20 | 0 | 0 | 0 | 0 | 0 | answered 20 | 2 | 18.9 | 1287 / 202 | 10.3 | 3.1 | 1484 | 85 |
+
+Each run's answer and calls are in `labs/week08/results/<backend>.jsonl`.
+
+### What the numbers say
+- **Accuracy was identical: 60 of 60 correct, and every failure counter at zero.** No malformed
+  arguments, no missing calls, no wrong tools, no tool call left as text, and every run answered in 2
+  steps. The tool-call problems reported for Qwen3.8 didn't appear here, with vLLM's `qwen3_coder`
+  parser and `strict` schemas.
+- **The open model was about 3.6 times slower:** a median of 17.4 s per run against 4.8 s, and 3.2 runs
+  per minute against 11.9.
+- **It used about 2.9 times the input tokens (1,217 against 426).** Each model counts with its own
+  tokenizer, and Qwen's chat template writes the tool definitions and tool-calling instructions into the
+  prompt as text, so the same conversation costs more tokens.
+- **And about 2.6 times the output tokens (200 against 77),** most of it Qwen3.8 thinking before each
+  step. Reasoning counts as output, and output is the slow part.
+- **Cost:** the 20 hosted runs cost about $0.0016 in all, under a hundredth of a cent each. The local runs
+  cost nothing per call, but they're paid for in the hardware, the power, and 3.6 times the wait.
+- **The Responses API on vLLM was slightly slower than Chat Completions:** 18.9 s against 17.4 s, a
+  TTFT of 1,484 ms against 1,325 ms, and about 70 more input tokens per run. The likely reason is that
+  through the Responses API the loop sends the model's reasoning items back on step 2, so there's more to
+  prefill. Through the adapter, the reasoning isn't sent back.
+- **Did any control stop a run?** No: all 60 stopped with `answered`. On a task this easy, the controls
+  had nothing to catch.
+
+### The ch. 9 formula, checked on my own machine
+- **Decoding:** an inter-token latency of 85 ms is about 11.8 tokens per second. Each decode step reads
+  all 27 GB of weights, so that's about 320 GB/s of memory bandwidth actually used. Set against the chip's
+  peak bandwidth, that's the MBU from ch. 9.
+- **Prefill:** a TTFT of about 1.3 s for a prompt of around 600 tokens (half the run's 1,217, since each
+  run has two calls).
+- **Total latency:** each run has 2 steps of about 100 output tokens, so TTFT + ITL × (output tokens − 1)
+  gives 2 × (1.325 + 0.085 × 99) ≈ 19.5 s, against a measured median of 17.4 s. The formula lands within
+  about 10%, from a mean set against a median and the tool calls between steps. **Decoding is about 85%
+  of each step**, so for this model on this machine, fewer output tokens is the biggest lever: turning
+  thinking off for simple tool steps, or a smaller model.
+
+### Model against serving
+Nothing failed, so there was nothing to split this time. Still, it's the question that matters with a
+customer: a **model** problem (a wrong choice, wrong arguments) is fixed with a better prompt, better tool
+descriptions or another model; a **serving** problem (the parser missing a call, a template mismatch, an
+endpoint that doesn't accept the items sent back) is fixed with a server flag, a chat template or an
+adapter. The benchmark's counters are built to tell the two apart: "calls as text" points at serving,
+while wrong tools and bad arguments point at the model.
+
+### Limits of this test
+- **One easy task.** Two obvious tools, one step of calls; it can't tell a capable model from a weaker one.
+  Capstone 1's fault scenarios (evaluated in week 20) are the real test.
+- **One request at a time.** These are single-user numbers. vllm-metal's continuous batching would raise
+  runs per minute under concurrent load, at some cost to each request's latency; that's Phase 4 (weeks
+  30 and 31), measured as goodput against a latency target.
+- **Thinking left on**, as Qwen3.8 ships. A run with it off would show how much of the 3.6 times is
+  reasoning.
+- **20 runs per backend.** Zero failures in 20 doesn't mean the true rate is zero, only that it's
+  probably below about one in seven (the rule of three: 3 ÷ 20).
+
+### What I'd tell a customer
+On a simple two-tool task, an open 27B model on one laptop matched the hosted model's accuracy, 20 of 20,
+with the same agent code and only the endpoint changed. It was 3.6 times slower and used about three
+times the tokens, mostly the model thinking, but it cost nothing per call and the data never left the
+machine. Whether that trade is worth it depends on their latency target, their volume and their data
+rules, and it has to be measured on their harder tasks, not on this one.
 
 ## Fri 4 Dec · Heaps, and two redos (planned)
 - Kth Largest Element in a Stream (LC703) and Last Stone Weight (LC1046).
@@ -231,7 +300,6 @@ request where I'd tell a customer not to build an agent, and what I'd offer inst
 | Item | From | Decision |
 | --- | --- | --- |
 | Cloud SQL `tasks-pg` stopped (`STOPPED`, `NEVER`) | Sun 29 Nov | check on Wed 2 Dec |
-| vllm-metal installed | Week 9 set-up | before Thu 3 Dec |
 | Docker memory 8 GB or more; kind, kubectl and Helm installed | Week 9 set-up | before Sat 5 Dec |
 | Tool schemas generated from a Pydantic model per tool | ch. 5 note | with week 10's schema validation (checklist 7) |
 | Partial index `ix_tasks_active` | Phase 1 | week 27 |
